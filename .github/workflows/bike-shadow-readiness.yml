@@ -37,3 +37,162 @@ jobs:
         run: pnpm build
       - name: Tests (domain, contracts, web, Worker in workerd)
         run: pnpm test
+
+  timing-capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Capture and verify domain test timing
+        working-directory: packages/domain
+        shell: bash
+        run: |
+          export SHADOW_ROOT="$GITHUB_WORKSPACE/.bike-timing-evidence"
+          mkdir -p "$SHADOW_ROOT/real" "$SHADOW_ROOT/controlled"
+          reporter=$(mktemp --suffix=.mjs "$PWD/.bike-timing-XXXXXX")
+          control=$(mktemp --suffix=.test.ts "$PWD/test/bike-timing-XXXXXX")
+          trap 'rm -f "$reporter" "$control"' EXIT
+          cat > "$reporter" <<'JS'
+          import { appendFileSync, writeFileSync } from 'node:fs'
+          import { createHash } from 'node:crypto'
+          import { relative } from 'node:path'
+          export default class TimingReporter {
+            start = process.hrtime.bigint()
+            timers = new Map()
+            ids = new Map()
+            now() { return process.hrtime.bigint() - this.start }
+            record(kind, fields = {}, at = this.now()) {
+              appendFileSync(process.env.SHADOW_OUT + '/events.jsonl', JSON.stringify({
+                kind, offset_ns: String(at), ...fields,
+              }) + '\n')
+            }
+            onTestModuleCollected(module) {
+              const plan = [...module.children.allTests()].map((test, index) => {
+                const test_id = createHash('sha256').update(relative(process.cwd(), module.moduleId))
+                  .update('\0').update(test.fullName).digest('hex')
+                this.ids.set(test.id, test_id)
+                return {ordinal: index + 1, test_id}
+              })
+              writeFileSync(process.env.SHADOW_OUT + '/plan.json', JSON.stringify({
+                cohort: 'instrumentation', checkout: process.env.GITHUB_SHA, run_id: process.env.GITHUB_RUN_ID,
+                attempt: process.env.GITHUB_RUN_ATTEMPT, runner: process.env.ImageVersion ?? null,
+                node: process.version, plan,
+              }) + '\n', {flag: 'wx'})
+              this.record('plan_frozen', {count: plan.length})
+            }
+            onTestCaseReady(test) {
+              const at = this.now()
+              const test_id = this.ids.get(test.id)
+              this.record('ready', {test_id}, at)
+              const due = at + 25000000n
+              const fire = () => {
+                const fired = this.now()
+                if (fired < due) {
+                  this.timers.set(test.id, setTimeout(fire, Math.ceil(Number(due - fired) / 1e6)))
+                  return
+                }
+                this.record('probe_fired', {test_id, due_ns: String(due), lag_ns: String(fired - due)}, fired)
+              }
+              this.timers.set(test.id, setTimeout(fire, 25))
+            }
+            onUserConsoleLog(log) {
+              if (process.env.SHADOW_MODE === 'controlled' && log.content.trim() === 'BIKE_TIMING_CONTROLLED_ERROR') {
+                this.record('controlled_error_observed', {test_id: this.ids.get(log.taskId)})
+              }
+            }
+            onTestCaseResult(test) {
+              const at = this.now()
+              clearTimeout(this.timers.get(test.id))
+              this.timers.delete(test.id)
+              this.record('verdict', {test_id: this.ids.get(test.id), state: test.result().state}, at)
+            }
+            onTestRunEnd(_modules, errors, reason) {
+              for (const timer of this.timers.values()) clearTimeout(timer)
+              this.timers.clear()
+              this.record('run_end', {reason, unhandled_error_count: errors.length})
+            }
+          }
+          JS
+          cat > "$control" <<'TS'
+          import { expect, test } from 'vitest'
+          const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+          test('instrumentation control passes', async () => {
+            await wait(120)
+            expect(true).toBe(true)
+          })
+          test('instrumentation control emits a signal and fails', async () => {
+            await wait(250)
+            console.error('BIKE_TIMING_CONTROLLED_ERROR')
+            await wait(120)
+            expect(true).toBe(false)
+          })
+          TS
+          export SHADOW_MODE=real SHADOW_OUT="$SHADOW_ROOT/real"
+          pnpm exec vitest run test/config.test.ts --maxWorkers=1 --no-file-parallelism --reporter "$reporter"
+          export SHADOW_MODE=controlled SHADOW_OUT="$SHADOW_ROOT/controlled"
+          status=0
+          pnpm exec vitest run "test/$(basename "$control")" --maxWorkers=1 --no-file-parallelism --reporter "$reporter" || status=$?
+          test "$status" -eq 1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const root = process.env.SHADOW_ROOT
+          function verify(mode) {
+            const base = root + '/' + mode
+            const {plan} = JSON.parse(readFileSync(base + '/plan.json', 'utf8'))
+            const events = readFileSync(base + '/events.jsonl', 'utf8').trim().split('\n').map(JSON.parse)
+            const offset = event => BigInt(event.offset_ns)
+            const id = event => event.test_id
+            assert.equal(events[0].kind, 'plan_frozen')
+            assert.ok(plan.length > 0)
+            assert.equal(new Set(plan.map(id)).size, plan.length)
+            assert.ok(events.every((e, i) => i === 0 || offset(events[i - 1]) <= offset(e)))
+            const ready = events.filter(e => e.kind === 'ready')
+            const verdicts = events.filter(e => e.kind === 'verdict')
+            assert.deepEqual(ready.map(id), plan.map(id))
+            assert.deepEqual(verdicts.map(id), plan.map(id))
+            const probes = events.filter(e => e.kind === 'probe_fired')
+            for (const probe of probes) {
+              const start = ready.find(e => id(e) === id(probe))
+              const end = verdicts.find(e => id(e) === id(probe))
+              assert.ok(offset(start) < offset(probe) && offset(probe) < offset(end))
+            }
+            const end = events.at(-1)
+            assert.equal(end.kind, 'run_end')
+            assert.equal(end.unhandled_error_count, 0)
+            assert.equal(end.reason, mode === 'real' ? 'passed' : 'failed')
+            const states = verdicts.map(e => e.state)
+            let controlledLeadMs = null
+            if (mode === 'real') assert.ok(states.every(s => s === 'passed'))
+            else {
+              assert.deepEqual(states, ['passed', 'failed'])
+              const signals = events.filter(e => e.kind === 'controlled_error_observed')
+              assert.equal(signals.length, 1)
+              const failure = verdicts[1]
+              const probe = probes.find(e => id(e) === id(failure))
+              assert.ok(probe && id(signals[0]) === id(failure))
+              assert.ok(offset(probe) < offset(signals[0]) && offset(signals[0]) < offset(failure))
+              controlledLeadMs = Number(offset(signals[0]) - offset(probe)) / 1e6
+            }
+            return {planned: plan.length, verdicts: states, callbacks: probes.length, controlled_lead_ms: controlledLeadMs}
+          }
+          const summary = {cohort: 'instrumentation', real: verify('real'), controlled: verify('controlled')}
+          writeFileSync(root + '/summary.json', JSON.stringify(summary, null, 2) + '\n')
+          console.log('Bike timing evidence ' + JSON.stringify(summary))
+          JS
+      - name: Save redacted timing evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bike-timing-instrumentation
+          path: .bike-timing-evidence/
+          include-hidden-files: true
+          retention-days: 14
