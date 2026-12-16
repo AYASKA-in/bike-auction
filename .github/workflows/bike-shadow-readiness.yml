@@ -1,0 +1,39 @@
+name: Bike research CI readiness
+
+on:
+  push:
+    branches: [research/bike-ci-readiness]
+    paths: [.github/workflows/bike-shadow-readiness.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Format
+        run: pnpm format:check
+      - name: Lint
+        run: pnpm lint
+      - name: Check Worker types from the tracked example
+        working-directory: apps/worker
+        run: |
+          test -f "$GITHUB_WORKSPACE/apps/worker/.dev.vars.example"
+          pnpm exec wrangler types --strict-vars=false --env-file "$GITHUB_WORKSPACE/apps/worker/.dev.vars.example" --check
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Build (web + Worker bundle dry-run)
+        run: pnpm build
+      - name: Tests (domain, contracts, web, Worker in workerd)
+        run: pnpm test
