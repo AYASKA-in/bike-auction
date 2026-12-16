@@ -2,14 +2,17 @@ name: Bike research CI readiness
 
 on:
   push:
-    branches: [research/bike-ci-readiness]
-    paths: [.github/workflows/bike-shadow-readiness.yml]
+    branches: [main, research/bike-ci-readiness]
+    paths:
+      - .github/workflows/bike-shadow-readiness.yml
+      - packages/domain/src/**
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    if: github.ref == 'refs/heads/research/bike-ci-readiness'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -39,12 +42,16 @@ jobs:
         run: pnpm test
 
   timing-capture:
+    if: github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      BIKE_PREVIOUS_COMMIT: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -56,7 +63,16 @@ jobs:
         shell: bash
         run: |
           export SHADOW_ROOT="$GITHUB_WORKSPACE/.bike-timing-evidence"
-          mkdir -p "$SHADOW_ROOT/real" "$SHADOW_ROOT/controlled"
+          mkdir -p "$SHADOW_ROOT/real"
+          export SHADOW_COHORT=instrumentation
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            changes=$(git diff --name-only "$BIKE_PREVIOUS_COMMIT" "$GITHUB_SHA" -- src/)
+            if [ -z "$changes" ]; then
+              echo 'No domain application source change to enroll.'
+              exit 0
+            fi
+            export SHADOW_COHORT=prospective-candidate
+          fi
           reporter=$(mktemp --suffix=.mjs "$PWD/.bike-timing-XXXXXX")
           control=$(mktemp --suffix=.test.ts "$PWD/test/bike-timing-XXXXXX")
           trap 'rm -f "$reporter" "$control"' EXIT
@@ -82,7 +98,7 @@ jobs:
                 return {ordinal: index + 1, test_id}
               })
               writeFileSync(process.env.SHADOW_OUT + '/plan.json', JSON.stringify({
-                cohort: 'instrumentation', checkout: process.env.GITHUB_SHA, run_id: process.env.GITHUB_RUN_ID,
+                cohort: process.env.SHADOW_COHORT, checkout: process.env.GITHUB_SHA, run_id: process.env.GITHUB_RUN_ID,
                 attempt: process.env.GITHUB_RUN_ATTEMPT, runner: process.env.ImageVersion ?? null,
                 node: process.version, plan,
               }) + '\n', {flag: 'wx'})
@@ -92,6 +108,7 @@ jobs:
               const at = this.now()
               const test_id = this.ids.get(test.id)
               this.record('ready', {test_id}, at)
+              if (process.env.SHADOW_MODE !== 'controlled') return
               const due = at + 25000000n
               const fire = () => {
                 const fired = this.now()
@@ -112,7 +129,10 @@ jobs:
               const at = this.now()
               clearTimeout(this.timers.get(test.id))
               this.timers.delete(test.id)
-              this.record('verdict', {test_id: this.ids.get(test.id), state: test.result().state}, at)
+              const state = test.result().state
+              const fields = {test_id: this.ids.get(test.id), state}
+              if (state === 'failed') fields.timestamp_source = 'vitest_reporter_result_receipt'
+              this.record('verdict', fields, at)
             }
             onTestRunEnd(_modules, errors, reason) {
               for (const timer of this.timers.values()) clearTimeout(timer)
@@ -136,11 +156,39 @@ jobs:
           })
           TS
           export SHADOW_MODE=real SHADOW_OUT="$SHADOW_ROOT/real"
-          pnpm exec vitest run test/config.test.ts --maxWorkers=1 --no-file-parallelism --reporter "$reporter"
-          export SHADOW_MODE=controlled SHADOW_OUT="$SHADOW_ROOT/controlled"
-          status=0
-          pnpm exec vitest run "test/$(basename "$control")" --maxWorkers=1 --no-file-parallelism --reporter "$reporter" || status=$?
-          test "$status" -eq 1
+          listing=$(mktemp)
+          trap 'rm -f "$reporter" "$control" "$listing"' EXIT
+          pnpm exec vitest list test/config.test.ts --maxWorkers=1 --no-file-parallelism --json="$listing"
+          node --input-type=module - "$listing" <<'JS'
+          import assert from 'node:assert/strict'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          import { createHash } from 'node:crypto'
+          import { relative, resolve } from 'node:path'
+          const listed = JSON.parse(readFileSync(process.argv[2], 'utf8'))
+          assert.ok(Array.isArray(listed) && listed.length > 0)
+          const ids = listed.map(test => {
+            const path = relative(process.cwd(), resolve(test.file))
+            assert.equal(path, 'test/config.test.ts')
+            assert.ok(typeof test.name === 'string' && test.name.length > 0)
+            return createHash('sha256').update(path).update('\0').update(test.name).digest('hex')
+          })
+          assert.equal(new Set(ids).size, ids.length)
+          writeFileSync(process.env.SHADOW_OUT + '/registered-plan.json', JSON.stringify({
+            cohort: process.env.SHADOW_COHORT, checkout: process.env.GITHUB_SHA, run_id: process.env.GITHUB_RUN_ID,
+            registered_utc: new Date().toISOString(), test_ids: ids,
+          }) + '\n', {flag: 'wx'})
+          JS
+          (cd "$SHADOW_OUT" && sha256sum registered-plan.json > registered-plan.sha256)
+          real_status=0
+          pnpm exec vitest run test/config.test.ts --maxWorkers=1 --no-file-parallelism --reporter "$reporter" || real_status=$?
+          (cd "$SHADOW_OUT" && sha256sum --check registered-plan.sha256)
+          if [ "$SHADOW_COHORT" = instrumentation ]; then
+            mkdir -p "$SHADOW_ROOT/controlled"
+            export SHADOW_MODE=controlled SHADOW_OUT="$SHADOW_ROOT/controlled"
+            status=0
+            pnpm exec vitest run "test/$(basename "$control")" --maxWorkers=1 --no-file-parallelism --reporter "$reporter" || status=$?
+            test "$status" -eq 1
+          fi
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict'
           import { readFileSync, writeFileSync } from 'node:fs'
@@ -168,11 +216,15 @@ jobs:
             const end = events.at(-1)
             assert.equal(end.kind, 'run_end')
             assert.equal(end.unhandled_error_count, 0)
-            assert.equal(end.reason, mode === 'real' ? 'passed' : 'failed')
+            assert.ok(['passed', 'failed'].includes(end.reason))
             const states = verdicts.map(e => e.state)
             let controlledLeadMs = null
-            if (mode === 'real') assert.ok(states.every(s => s === 'passed'))
-            else {
+            if (mode === 'real') {
+              const registration = JSON.parse(readFileSync(base + '/registered-plan.json', 'utf8'))
+              assert.deepEqual(registration.test_ids, plan.map(id))
+              assert.ok(states.every(s => ['passed', 'failed'].includes(s)))
+              assert.equal(end.reason, states.includes('failed') ? 'failed' : 'passed')
+            } else {
               assert.deepEqual(states, ['passed', 'failed'])
               const signals = events.filter(e => e.kind === 'controlled_error_observed')
               assert.equal(signals.length, 1)
@@ -182,17 +234,21 @@ jobs:
               assert.ok(offset(probe) < offset(signals[0]) && offset(signals[0]) < offset(failure))
               controlledLeadMs = Number(offset(signals[0]) - offset(probe)) / 1e6
             }
-            return {planned: plan.length, verdicts: states, callbacks: probes.length, controlled_lead_ms: controlledLeadMs}
+            const failure = verdicts.find(event => event.state === 'failed')
+            return {planned: plan.length, verdicts: states, callbacks: probes.length, controlled_lead_ms: controlledLeadMs,
+              first_failing_verdict: failure ? {offset_ns: failure.offset_ns, source: failure.timestamp_source} : null}
           }
-          const summary = {cohort: 'instrumentation', real: verify('real'), controlled: verify('controlled')}
+          const summary = {cohort: process.env.SHADOW_COHORT, real: verify('real')}
+          if (summary.cohort === 'instrumentation') summary.controlled = verify('controlled')
           writeFileSync(root + '/summary.json', JSON.stringify(summary, null, 2) + '\n')
           console.log('Bike timing evidence ' + JSON.stringify(summary))
           JS
+          exit "$real_status"
       - name: Save redacted timing evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bike-timing-instrumentation
+          name: bike-timing-evidence
           path: .bike-timing-evidence/
           include-hidden-files: true
           retention-days: 14
