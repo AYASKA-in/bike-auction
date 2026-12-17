@@ -10,6 +10,7 @@ on:
     paths:
       - .github/workflows/bike-shadow-readiness.yml
       - packages/domain/src/**
+      - apps/worker/src/**
 
 permissions:
   contents: read
@@ -49,38 +50,58 @@ jobs:
     if: github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(github.ref_name == 'main' && '["domain","worker"]' || github.ref_name == 'research/bike-worker-timing' && '["worker-pilot","worker-collection-check"]' || '["domain"]') }}
     env:
+      SHADOW_LANE: ${{ matrix.lane }}
       BIKE_PREVIOUS_COMMIT: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Check source-change eligibility
+        id: eligibility
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            paths=(packages/domain/src/)
+            if [ "$SHADOW_LANE" = worker ]; then paths+=(apps/worker/src/); fi
+            changes=$(git diff --name-only "$BIKE_PREVIOUS_COMMIT" "$GITHUB_SHA" -- "${paths[@]}")
+            if [ -z "$changes" ]; then
+              echo 'No eligible application source change.'
+              exit 0
+            fi
+          fi
+          echo 'capture=true' >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@v4
+        if: steps.eligibility.outputs.capture == 'true'
       - uses: actions/setup-node@v4
+        if: steps.eligibility.outputs.capture == 'true'
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+        if: steps.eligibility.outputs.capture == 'true'
       - name: Capture and verify test timing
-        working-directory: ${{ github.ref_name == 'research/bike-worker-timing' && 'apps/worker' || 'packages/domain' }}
+        if: steps.eligibility.outputs.capture == 'true'
+        working-directory: ${{ matrix.lane != 'domain' && 'apps/worker' || 'packages/domain' }}
         shell: bash
         run: |
           export SHADOW_ROOT="$GITHUB_WORKSPACE/.bike-timing-evidence"
           mkdir -p "$SHADOW_ROOT/real"
-          export SHADOW_COHORT=instrumentation SHADOW_TEST=test/config.test.ts
-          if [ "$GITHUB_REF_NAME" = research/bike-worker-timing ]; then
-            export SHADOW_COHORT=worker-instrumentation SHADOW_TEST=test/settlement.test.ts
-            node scripts/ensure-assets.mjs
-          fi
-          if [ "$GITHUB_REF" = refs/heads/main ]; then
-            changes=$(git diff --name-only "$BIKE_PREVIOUS_COMMIT" "$GITHUB_SHA" -- src/)
-            if [ -z "$changes" ]; then
-              echo 'No domain application source change to enroll.'
-              exit 0
-            fi
-            export SHADOW_COHORT=prospective-candidate
-          fi
+          case "$SHADOW_LANE" in
+            domain)
+              export SHADOW_TEST=test/config.test.ts SHADOW_COHORT=instrumentation
+              if [ "$GITHUB_REF_NAME" = main ]; then export SHADOW_COHORT=prospective-candidate; fi
+              ;;
+            worker) export SHADOW_TEST=test/settlement.test.ts SHADOW_COHORT=worker-prospective-candidate ;;
+            worker-pilot) export SHADOW_TEST=test/settlement.test.ts SHADOW_COHORT=worker-instrumentation ;;
+            worker-collection-check) export SHADOW_TEST=test/settlement.test.ts SHADOW_COHORT=worker-collection-check ;;
+          esac
+          if [ "$SHADOW_LANE" != domain ]; then node scripts/ensure-assets.mjs; fi
           reporter=$(mktemp --suffix=.mjs "$PWD/.bike-timing-XXXXXX")
           control=$(mktemp --suffix=.test.ts "$PWD/test/bike-timing-XXXXXX")
           trap 'rm -f "$reporter" "$control"' EXIT
@@ -142,7 +163,7 @@ jobs:
               const at = this.now()
               const test_id = this.ids.get(test.id)
               this.record('ready', {test_id}, at)
-              if (process.env.SHADOW_COHORT === 'worker-instrumentation') return
+              if (process.env.SHADOW_LANE !== 'domain') return
               const due = at + 25000000n
               const fire = () => {
                 const fired = this.now()
@@ -192,7 +213,7 @@ jobs:
             onUserConsoleLog(log) {
               const at = this.now()
               const test_id = this.ids.get(log.taskId)
-              if (process.env.SHADOW_COHORT === 'worker-instrumentation' && log.type === 'stdout') {
+              if (process.env.SHADOW_LANE !== 'domain' && log.type === 'stdout') {
                 const received_ms = Date.now()
                 for (const line of log.content.split('\n')) {
                   const marker = /^BIKE_WORKER_BODY (start|end|throw) (\d{13})$/.exec(line.trim())
@@ -201,8 +222,10 @@ jobs:
                   this.record('worker_body_marker', {
                     test_id: test_id ?? null, phase, emitted_ms: Number(marker[2]), received_ms,
                   }, at)
-                  if (phase === 'start') this.startPair(test_id, at)
-                  else this.stopPair(test_id, phase, at)
+                  if (process.env.SHADOW_LANE === 'worker-pilot') {
+                    if (phase === 'start') this.startPair(test_id, at)
+                    else this.stopPair(test_id, phase, at)
+                  }
                 }
               }
               if (log.type !== 'stderr' || !test_id) return
@@ -269,10 +292,12 @@ jobs:
           writeFileSync(process.env.SHADOW_OUT + '/registered-plan.json', JSON.stringify({
             cohort: process.env.SHADOW_COHORT, checkout: process.env.GITHUB_SHA, run_id: process.env.GITHUB_RUN_ID,
             registered_utc: new Date().toISOString(), test_ids: ids,
+            lane: process.env.SHADOW_LANE, previous_checkout: process.env.BIKE_PREVIOUS_COMMIT,
+            test_file: process.env.SHADOW_TEST,
           }) + '\n', {flag: 'wx'})
           JS
           (cd "$SHADOW_OUT" && sha256sum registered-plan.json > registered-plan.sha256)
-          if [ "$SHADOW_COHORT" = worker-instrumentation ]; then
+          if [ "$SHADOW_LANE" != domain ]; then
             node --input-type=module <<'JS'
           import assert from 'node:assert/strict'
           import { readFileSync, writeFileSync } from 'node:fs'
@@ -280,7 +305,6 @@ jobs:
           const source = readFileSync(path, 'utf8')
           const binding = '{ beforeAll, describe, expect, it } from "vitest"'
           assert.equal(source.split(binding).length, 2)
-          assert.equal([...source.matchAll(/\bit\(/g)].length, 14)
           const wrapper = [
             '',
             'function it(name: string, body: () => Promise<void>, timeout?: number) {',
@@ -381,10 +405,10 @@ jobs:
           JS
           exit "$real_status"
       - name: Save redacted timing evidence
-        if: always()
+        if: always() && steps.eligibility.outputs.capture == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: bike-timing-evidence
+          name: ${{ matrix.lane == 'domain' && 'bike-timing-evidence' || format('bike-timing-evidence-{0}', matrix.lane) }}
           path: .bike-timing-evidence/
           include-hidden-files: true
           retention-days: 14
