@@ -2,10 +2,15 @@ name: Bike research CI readiness
 
 on:
   push:
-    branches: [main, research/bike-ci-readiness, research/bike-timing-clock]
+    branches:
+      - main
+      - research/bike-ci-readiness
+      - research/bike-timing-clock
+      - research/bike-worker-timing
     paths:
       - .github/workflows/bike-shadow-readiness.yml
       - packages/domain/src/**
+      - apps/worker/src/**
 
 permissions:
   contents: read
@@ -45,34 +50,58 @@ jobs:
     if: github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(github.ref_name == 'main' && '["domain","worker"]' || github.ref_name == 'research/bike-worker-timing' && '["worker-pilot","worker-collection-check"]' || '["domain"]') }}
     env:
+      SHADOW_LANE: ${{ matrix.lane }}
       BIKE_PREVIOUS_COMMIT: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Check source-change eligibility
+        id: eligibility
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            paths=(packages/domain/src/)
+            if [ "$SHADOW_LANE" = worker ]; then paths+=(apps/worker/src/); fi
+            changes=$(git diff --name-only "$BIKE_PREVIOUS_COMMIT" "$GITHUB_SHA" -- "${paths[@]}")
+            if [ -z "$changes" ]; then
+              echo 'No eligible application source change.'
+              exit 0
+            fi
+          fi
+          echo 'capture=true' >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@v4
+        if: steps.eligibility.outputs.capture == 'true'
       - uses: actions/setup-node@v4
+        if: steps.eligibility.outputs.capture == 'true'
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Capture and verify domain test timing
-        working-directory: packages/domain
+        if: steps.eligibility.outputs.capture == 'true'
+      - name: Capture and verify test timing
+        if: steps.eligibility.outputs.capture == 'true'
+        working-directory: ${{ matrix.lane != 'domain' && 'apps/worker' || 'packages/domain' }}
         shell: bash
         run: |
           export SHADOW_ROOT="$GITHUB_WORKSPACE/.bike-timing-evidence"
           mkdir -p "$SHADOW_ROOT/real"
-          export SHADOW_COHORT=instrumentation
-          if [ "$GITHUB_REF" = refs/heads/main ]; then
-            changes=$(git diff --name-only "$BIKE_PREVIOUS_COMMIT" "$GITHUB_SHA" -- src/)
-            if [ -z "$changes" ]; then
-              echo 'No domain application source change to enroll.'
-              exit 0
-            fi
-            export SHADOW_COHORT=prospective-candidate
-          fi
+          case "$SHADOW_LANE" in
+            domain)
+              export SHADOW_TEST=test/config.test.ts SHADOW_COHORT=instrumentation
+              if [ "$GITHUB_REF_NAME" = main ]; then export SHADOW_COHORT=prospective-candidate; fi
+              ;;
+            worker) export SHADOW_TEST=test/settlement.test.ts SHADOW_COHORT=worker-prospective-candidate ;;
+            worker-pilot) export SHADOW_TEST=test/settlement.test.ts SHADOW_COHORT=worker-instrumentation ;;
+            worker-collection-check) export SHADOW_TEST=test/settlement.test.ts SHADOW_COHORT=worker-collection-check ;;
+          esac
+          if [ "$SHADOW_LANE" != domain ]; then node scripts/ensure-assets.mjs; fi
           reporter=$(mktemp --suffix=.mjs "$PWD/.bike-timing-XXXXXX")
           control=$(mktemp --suffix=.test.ts "$PWD/test/bike-timing-XXXXXX")
           trap 'rm -f "$reporter" "$control"' EXIT
@@ -80,7 +109,27 @@ jobs:
           import { appendFileSync, writeFileSync } from 'node:fs'
           import { createHash } from 'node:crypto'
           import { relative } from 'node:path'
+          // One previous healthy engineering run. These deadlines are smoke-test settings.
+          const workerReferenceMs = {
+            "f9eb557c97385aff5ce36c74c23fe6fedf86b570fae15e5e46f57730c9bfab73": 2964,
+            "d992293d4865466ce67c081f42aecd0913cc18d63a59e3b19a0c6dee413a3e4a": 63,
+            "b3e74ce9c06e3ba622ceaef91f305a781c24382c7d212887ea8886f56e008786": 61,
+            "454f0c4d99c5bdf5b2e0e2c881abb6c90e9f24cd18baaa7e234f61538e962b7b": 111,
+            "15769ce300926ec5c075d65c49ba47b8f613e5a2714325a9c51aa94d519d4204": 368,
+            "d30b63ff88e36445cc1237096ffc1b8063a08b4e837203ec6b5690a01645c92f": 149,
+            "de3220ff277b3fe451f5e2cc8c1af7f47c2eff17fbe6645e508511cb68968405": 106,
+            "0ac17573b3e28d5d7b75063a3ca92603e384bc32efeccb3789bb84961fcd3134": 186,
+            "a15c6745bf2daf3c87ffaca41507f7acb76e36678c51f8686aa413190692a2e4": 26,
+            "e6a4c6f02413fe765f353488542fea41eaf7c72f13bcfb36f79876e77d560146": 219,
+            "ecc399ac50acecffdc20f0b628bad2776433c13efeca07501263098e5e0ee043": 2930,
+            "32552c22e5c0d9270bc063d11272e99ec3d606d963796bd3d362fbce96bad62b": 95,
+            "ac86c249c39eddc6c85e1f984380a776b899bea685d887431563d8d747cf3ab9": 155,
+            "169f6edb51476388ecd5538596737150dde65fb853202e1112d5474f638fe03c": 75
+          }
+          const ordinaryReferenceMs = 130
           export default class TimingReporter {
+            paired = new Map()
+            seenStarts = new Set()
             start = process.hrtime.bigint()
             timers = new Map()
             ids = new Map()
@@ -104,10 +153,17 @@ jobs:
               }) + '\n', {flag: 'wx'})
               this.record('plan_frozen', {count: plan.length})
             }
+            onHookStart(context) { this.recordHook('hook_start', context) }
+            onHookEnd(context) { this.recordHook('hook_end', context) }
+            recordHook(kind, { name, entity }) {
+              const entity_id = createHash('sha256').update(entity.id).digest('hex')
+              this.record(kind, { hook: name, entity_id, entity_type: entity.type })
+            }
             onTestCaseReady(test) {
               const at = this.now()
               const test_id = this.ids.get(test.id)
               this.record('ready', {test_id}, at)
+              if (process.env.SHADOW_LANE !== 'domain') return
               const due = at + 25000000n
               const fire = () => {
                 const fired = this.now()
@@ -119,9 +175,59 @@ jobs:
               }
               this.timers.set(test.id, setTimeout(fire, 25))
             }
+            startPair(test_id, at) {
+              if (!test_id || this.seenStarts.has(test_id)) return
+              this.seenStarts.add(test_id)
+              const reference = workerReferenceMs[test_id]
+              if (reference === undefined) {
+                this.record('paired_abstain', {test_id, reason: 'missing_reference'}, at)
+                return
+              }
+              const deadlines_ms = {ordinary: Math.ceil(ordinaryReferenceMs * 1.25),
+                test_specific: Math.ceil(reference * 1.25)}
+              const handles = new Map()
+              this.paired.set(test_id, handles)
+              this.record('paired_start', {test_id, deadlines_ms, reference_run: 50008002230}, at)
+              for (const [policy, waitMs] of Object.entries(deadlines_ms)) {
+                const due = at + BigInt(waitMs) * 1000000n
+                const fire = () => {
+                  if (this.paired.get(test_id) !== handles) return
+                  const fired = this.now()
+                  if (fired < due) {
+                    handles.set(policy, setTimeout(fire, Math.ceil(Number(due - fired) / 1e6)))
+                    return
+                  }
+                  handles.delete(policy)
+                  this.record('paired_fired', {test_id, policy, due_ns: String(due), lag_ns: String(fired - due)}, fired)
+                }
+                handles.set(policy, setTimeout(fire, Math.max(0, Math.ceil(Number(due - this.now()) / 1e6))))
+              }
+            }
+            stopPair(test_id, reason, at) {
+              const handles = this.paired.get(test_id)
+              if (!handles) return
+              for (const timer of handles.values()) clearTimeout(timer)
+              this.paired.delete(test_id)
+              this.record('paired_stop', {test_id, reason}, at)
+            }
             onUserConsoleLog(log) {
               const at = this.now()
               const test_id = this.ids.get(log.taskId)
+              if (process.env.SHADOW_LANE !== 'domain' && log.type === 'stdout') {
+                const received_ms = Date.now()
+                for (const line of log.content.split('\n')) {
+                  const marker = /^BIKE_WORKER_BODY (start|end|throw) (\d{13})$/.exec(line.trim())
+                  if (!marker) continue
+                  const phase = marker[1]
+                  this.record('worker_body_marker', {
+                    test_id: test_id ?? null, phase, emitted_ms: Number(marker[2]), received_ms,
+                  }, at)
+                  if (process.env.SHADOW_LANE === 'worker-pilot') {
+                    if (phase === 'start') this.startPair(test_id, at)
+                    else this.stopPair(test_id, phase, at)
+                  }
+                }
+              }
               if (log.type !== 'stderr' || !test_id) return
               const controlled = process.env.SHADOW_MODE === 'controlled'
                 && log.content.trim() === 'BIKE_TIMING_CONTROLLED_ERROR'
@@ -134,14 +240,20 @@ jobs:
               clearTimeout(this.timers.get(test.id))
               this.timers.delete(test.id)
               const state = test.result().state
-              const fields = {test_id: this.ids.get(test.id), state}
+              const diagnostic = test.diagnostic()
+              const fields = {test_id: this.ids.get(test.id), state,
+                diagnostic_duration_ms: diagnostic?.duration ?? null,
+              }
               if (state === 'failed') fields.timestamp_source = 'vitest_reporter_result_receipt'
+              this.stopPair(fields.test_id, 'verdict_fallback', at)
               this.record('verdict', fields, at)
             }
             onTestRunEnd(_modules, errors, reason) {
               for (const timer of this.timers.values()) clearTimeout(timer)
               this.timers.clear()
-              this.record('run_end', {reason, unhandled_error_count: errors.length})
+              const at = this.now()
+              for (const test_id of this.paired.keys()) this.stopPair(test_id, 'run_end_fallback', at)
+              this.record('run_end', {reason, unhandled_error_count: errors.length}, at)
             }
           }
           JS
@@ -162,7 +274,7 @@ jobs:
           export SHADOW_MODE=real SHADOW_OUT="$SHADOW_ROOT/real"
           listing=$(mktemp)
           trap 'rm -f "$reporter" "$control" "$listing"' EXIT
-          pnpm exec vitest list test/config.test.ts --maxWorkers=1 --no-file-parallelism --json="$listing"
+          pnpm exec vitest list "$SHADOW_TEST" --maxWorkers=1 --no-file-parallelism --json="$listing"
           node --input-type=module - "$listing" <<'JS'
           import assert from 'node:assert/strict'
           import { readFileSync, writeFileSync } from 'node:fs'
@@ -172,7 +284,7 @@ jobs:
           assert.ok(Array.isArray(listed) && listed.length > 0)
           const ids = listed.map(test => {
             const path = relative(process.cwd(), resolve(test.file))
-            assert.equal(path, 'test/config.test.ts')
+            assert.equal(path, process.env.SHADOW_TEST)
             assert.ok(typeof test.name === 'string' && test.name.length > 0)
             return createHash('sha256').update(path).update('\0').update(test.name).digest('hex')
           })
@@ -180,11 +292,41 @@ jobs:
           writeFileSync(process.env.SHADOW_OUT + '/registered-plan.json', JSON.stringify({
             cohort: process.env.SHADOW_COHORT, checkout: process.env.GITHUB_SHA, run_id: process.env.GITHUB_RUN_ID,
             registered_utc: new Date().toISOString(), test_ids: ids,
+            lane: process.env.SHADOW_LANE, previous_checkout: process.env.BIKE_PREVIOUS_COMMIT,
+            test_file: process.env.SHADOW_TEST,
           }) + '\n', {flag: 'wx'})
           JS
           (cd "$SHADOW_OUT" && sha256sum registered-plan.json > registered-plan.sha256)
+          if [ "$SHADOW_LANE" != domain ]; then
+            node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const path = process.env.SHADOW_TEST
+          const source = readFileSync(path, 'utf8')
+          const binding = '{ beforeAll, describe, expect, it } from "vitest"'
+          assert.equal(source.split(binding).length, 2)
+          const wrapper = [
+            '',
+            'function it(name: string, body: () => Promise<void>, timeout?: number) {',
+            '  return originalIt(name, async () => {',
+            '    console.log("BIKE_WORKER_BODY start " + Date.now())',
+            '    try {',
+            '      await body()',
+            '    } catch (error) {',
+            '      console.log("BIKE_WORKER_BODY throw " + Date.now())',
+            '      throw error',
+            '    } finally {',
+            '      console.log("BIKE_WORKER_BODY end " + Date.now())',
+            '    }',
+            '  }, timeout)',
+            '}',
+            '',
+          ].join('\n')
+          writeFileSync(path, source.replace(binding, '{ beforeAll, describe, expect, it as originalIt } from "vitest"') + wrapper)
+          JS
+          fi
           real_status=0
-          pnpm exec vitest run test/config.test.ts --maxWorkers=1 --no-file-parallelism --reporter "$reporter" || real_status=$?
+          pnpm exec vitest run "$SHADOW_TEST" --maxWorkers=1 --no-file-parallelism --reporter "$reporter" || real_status=$?
           (cd "$SHADOW_OUT" && sha256sum --check registered-plan.sha256)
           if [ "$SHADOW_COHORT" = instrumentation ]; then
             mkdir -p "$SHADOW_ROOT/controlled"
@@ -263,10 +405,10 @@ jobs:
           JS
           exit "$real_status"
       - name: Save redacted timing evidence
-        if: always()
+        if: always() && steps.eligibility.outputs.capture == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: bike-timing-evidence
+          name: ${{ matrix.lane == 'domain' && 'bike-timing-evidence' || format('bike-timing-evidence-{0}', matrix.lane) }}
           path: .bike-timing-evidence/
           include-hidden-files: true
           retention-days: 14
