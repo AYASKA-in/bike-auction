@@ -2,7 +2,7 @@ name: Bike research CI readiness
 
 on:
   push:
-    branches: [main, research/bike-ci-readiness]
+    branches: [main, research/bike-ci-readiness, research/bike-timing-clock]
     paths:
       - .github/workflows/bike-shadow-readiness.yml
       - packages/domain/src/**
@@ -108,7 +108,6 @@ jobs:
               const at = this.now()
               const test_id = this.ids.get(test.id)
               this.record('ready', {test_id}, at)
-              if (process.env.SHADOW_MODE !== 'controlled') return
               const due = at + 25000000n
               const fire = () => {
                 const fired = this.now()
@@ -121,9 +120,14 @@ jobs:
               this.timers.set(test.id, setTimeout(fire, 25))
             }
             onUserConsoleLog(log) {
-              if (process.env.SHADOW_MODE === 'controlled' && log.content.trim() === 'BIKE_TIMING_CONTROLLED_ERROR') {
-                this.record('controlled_error_observed', {test_id: this.ids.get(log.taskId)})
-              }
+              const at = this.now()
+              const test_id = this.ids.get(log.taskId)
+              if (log.type !== 'stderr' || !test_id) return
+              const controlled = process.env.SHADOW_MODE === 'controlled'
+                && log.content.trim() === 'BIKE_TIMING_CONTROLLED_ERROR'
+              this.record('stderr_observed', {
+                test_id, source: 'vitest_reporter_test_stderr_receipt', controlled,
+              }, at)
             }
             onTestCaseResult(test) {
               const at = this.now()
@@ -208,11 +212,17 @@ jobs:
             assert.deepEqual(ready.map(id), plan.map(id))
             assert.deepEqual(verdicts.map(id), plan.map(id))
             const probes = events.filter(e => e.kind === 'probe_fired')
+            const signals = events.filter(e => e.kind === 'stderr_observed')
+            assert.equal(new Set(probes.map(id)).size, probes.length)
             for (const probe of probes) {
               const start = ready.find(e => id(e) === id(probe))
               const end = verdicts.find(e => id(e) === id(probe))
               assert.ok(offset(start) < offset(probe) && offset(probe) < offset(end))
+              assert.equal(BigInt(probe.due_ns), offset(start) + 25000000n)
+              assert.equal(BigInt(probe.lag_ns), offset(probe) - BigInt(probe.due_ns))
+              assert.ok(BigInt(probe.lag_ns) >= 0n)
             }
+            assert.ok(signals.every(signal => ready.some(e => id(e) === id(signal))))
             const end = events.at(-1)
             assert.equal(end.kind, 'run_end')
             assert.equal(end.unhandled_error_count, 0)
@@ -223,22 +233,30 @@ jobs:
               const registration = JSON.parse(readFileSync(base + '/registered-plan.json', 'utf8'))
               assert.deepEqual(registration.test_ids, plan.map(id))
               assert.ok(states.every(s => ['passed', 'failed'].includes(s)))
+              assert.ok(signals.every(signal => !signal.controlled))
               assert.equal(end.reason, states.includes('failed') ? 'failed' : 'passed')
             } else {
               assert.deepEqual(states, ['passed', 'failed'])
-              const signals = events.filter(e => e.kind === 'controlled_error_observed')
-              assert.equal(signals.length, 1)
+              const markers = signals.filter(signal => signal.controlled)
+              assert.equal(markers.length, 1)
               const failure = verdicts[1]
               const probe = probes.find(e => id(e) === id(failure))
-              assert.ok(probe && id(signals[0]) === id(failure))
-              assert.ok(offset(probe) < offset(signals[0]) && offset(signals[0]) < offset(failure))
-              controlledLeadMs = Number(offset(signals[0]) - offset(probe)) / 1e6
+              assert.ok(probe && id(markers[0]) === id(failure))
+              assert.ok(offset(probe) < offset(markers[0]) && offset(markers[0]) < offset(failure))
+              controlledLeadMs = Number(offset(markers[0]) - offset(probe)) / 1e6
             }
             const failure = verdicts.find(event => event.state === 'failed')
+            const earlierStderr = failure
+              ? signals.find(e => id(e) === id(failure) && offset(e) < offset(failure))
+              : undefined
             return {planned: plan.length, verdicts: states, callbacks: probes.length, controlled_lead_ms: controlledLeadMs,
+              stderr_receipts: signals.length, probe_delay_ms: 25,
+              first_failed_test_pre_verdict_stderr: earlierStderr
+                ? {offset_ns: earlierStderr.offset_ns, source: earlierStderr.source}
+                : null,
               first_failing_verdict: failure ? {offset_ns: failure.offset_ns, source: failure.timestamp_source} : null}
           }
-          const summary = {cohort: process.env.SHADOW_COHORT, real: verify('real')}
+          const summary = {schema_version: 2, cohort: process.env.SHADOW_COHORT, real: verify('real')}
           if (summary.cohort === 'instrumentation') summary.controlled = verify('controlled')
           writeFileSync(root + '/summary.json', JSON.stringify(summary, null, 2) + '\n')
           console.log('Bike timing evidence ' + JSON.stringify(summary))
