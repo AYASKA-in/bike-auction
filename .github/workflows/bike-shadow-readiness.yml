@@ -88,7 +88,27 @@ jobs:
           import { appendFileSync, writeFileSync } from 'node:fs'
           import { createHash } from 'node:crypto'
           import { relative } from 'node:path'
+          // One previous healthy engineering run. These deadlines are smoke-test settings.
+          const workerReferenceMs = {
+            "f9eb557c97385aff5ce36c74c23fe6fedf86b570fae15e5e46f57730c9bfab73": 2964,
+            "d992293d4865466ce67c081f42aecd0913cc18d63a59e3b19a0c6dee413a3e4a": 63,
+            "b3e74ce9c06e3ba622ceaef91f305a781c24382c7d212887ea8886f56e008786": 61,
+            "454f0c4d99c5bdf5b2e0e2c881abb6c90e9f24cd18baaa7e234f61538e962b7b": 111,
+            "15769ce300926ec5c075d65c49ba47b8f613e5a2714325a9c51aa94d519d4204": 368,
+            "d30b63ff88e36445cc1237096ffc1b8063a08b4e837203ec6b5690a01645c92f": 149,
+            "de3220ff277b3fe451f5e2cc8c1af7f47c2eff17fbe6645e508511cb68968405": 106,
+            "0ac17573b3e28d5d7b75063a3ca92603e384bc32efeccb3789bb84961fcd3134": 186,
+            "a15c6745bf2daf3c87ffaca41507f7acb76e36678c51f8686aa413190692a2e4": 26,
+            "e6a4c6f02413fe765f353488542fea41eaf7c72f13bcfb36f79876e77d560146": 219,
+            "ecc399ac50acecffdc20f0b628bad2776433c13efeca07501263098e5e0ee043": 2930,
+            "32552c22e5c0d9270bc063d11272e99ec3d606d963796bd3d362fbce96bad62b": 95,
+            "ac86c249c39eddc6c85e1f984380a776b899bea685d887431563d8d747cf3ab9": 155,
+            "169f6edb51476388ecd5538596737150dde65fb853202e1112d5474f638fe03c": 75
+          }
+          const ordinaryReferenceMs = 130
           export default class TimingReporter {
+            paired = new Map()
+            seenStarts = new Set()
             start = process.hrtime.bigint()
             timers = new Map()
             ids = new Map()
@@ -122,6 +142,7 @@ jobs:
               const at = this.now()
               const test_id = this.ids.get(test.id)
               this.record('ready', {test_id}, at)
+              if (process.env.SHADOW_COHORT === 'worker-instrumentation') return
               const due = at + 25000000n
               const fire = () => {
                 const fired = this.now()
@@ -133,6 +154,41 @@ jobs:
               }
               this.timers.set(test.id, setTimeout(fire, 25))
             }
+            startPair(test_id, at) {
+              if (!test_id || this.seenStarts.has(test_id)) return
+              this.seenStarts.add(test_id)
+              const reference = workerReferenceMs[test_id]
+              if (reference === undefined) {
+                this.record('paired_abstain', {test_id, reason: 'missing_reference'}, at)
+                return
+              }
+              const deadlines_ms = {ordinary: Math.ceil(ordinaryReferenceMs * 1.25),
+                test_specific: Math.ceil(reference * 1.25)}
+              const handles = new Map()
+              this.paired.set(test_id, handles)
+              this.record('paired_start', {test_id, deadlines_ms, reference_run: 50008002230}, at)
+              for (const [policy, waitMs] of Object.entries(deadlines_ms)) {
+                const due = at + BigInt(waitMs) * 1000000n
+                const fire = () => {
+                  if (this.paired.get(test_id) !== handles) return
+                  const fired = this.now()
+                  if (fired < due) {
+                    handles.set(policy, setTimeout(fire, Math.ceil(Number(due - fired) / 1e6)))
+                    return
+                  }
+                  handles.delete(policy)
+                  this.record('paired_fired', {test_id, policy, due_ns: String(due), lag_ns: String(fired - due)}, fired)
+                }
+                handles.set(policy, setTimeout(fire, Math.max(0, Math.ceil(Number(due - this.now()) / 1e6))))
+              }
+            }
+            stopPair(test_id, reason, at) {
+              const handles = this.paired.get(test_id)
+              if (!handles) return
+              for (const timer of handles.values()) clearTimeout(timer)
+              this.paired.delete(test_id)
+              this.record('paired_stop', {test_id, reason}, at)
+            }
             onUserConsoleLog(log) {
               const at = this.now()
               const test_id = this.ids.get(log.taskId)
@@ -140,9 +196,13 @@ jobs:
                 const received_ms = Date.now()
                 for (const line of log.content.split('\n')) {
                   const marker = /^BIKE_WORKER_BODY (start|end|throw) (\d{13})$/.exec(line.trim())
-                  if (marker) this.record('worker_body_marker', {
-                    test_id: test_id ?? null, phase: marker[1], emitted_ms: Number(marker[2]), received_ms,
+                  if (!marker) continue
+                  const phase = marker[1]
+                  this.record('worker_body_marker', {
+                    test_id: test_id ?? null, phase, emitted_ms: Number(marker[2]), received_ms,
                   }, at)
+                  if (phase === 'start') this.startPair(test_id, at)
+                  else this.stopPair(test_id, phase, at)
                 }
               }
               if (log.type !== 'stderr' || !test_id) return
@@ -162,12 +222,15 @@ jobs:
                 diagnostic_duration_ms: diagnostic?.duration ?? null,
               }
               if (state === 'failed') fields.timestamp_source = 'vitest_reporter_result_receipt'
+              this.stopPair(fields.test_id, 'verdict_fallback', at)
               this.record('verdict', fields, at)
             }
             onTestRunEnd(_modules, errors, reason) {
               for (const timer of this.timers.values()) clearTimeout(timer)
               this.timers.clear()
-              this.record('run_end', {reason, unhandled_error_count: errors.length})
+              const at = this.now()
+              for (const test_id of this.paired.keys()) this.stopPair(test_id, 'run_end_fallback', at)
+              this.record('run_end', {reason, unhandled_error_count: errors.length}, at)
             }
           }
           JS
