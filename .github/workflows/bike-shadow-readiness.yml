@@ -136,6 +136,15 @@ jobs:
             onUserConsoleLog(log) {
               const at = this.now()
               const test_id = this.ids.get(log.taskId)
+              if (process.env.SHADOW_COHORT === 'worker-instrumentation' && log.type === 'stdout') {
+                const received_ms = Date.now()
+                for (const line of log.content.split('\n')) {
+                  const marker = /^BIKE_WORKER_BODY (start|end|throw) (\d{13})$/.exec(line.trim())
+                  if (marker) this.record('worker_body_marker', {
+                    test_id: test_id ?? null, phase: marker[1], emitted_ms: Number(marker[2]), received_ms,
+                  }, at)
+                }
+              }
               if (log.type !== 'stderr' || !test_id) return
               const controlled = process.env.SHADOW_MODE === 'controlled'
                 && log.content.trim() === 'BIKE_TIMING_CONTROLLED_ERROR'
@@ -200,6 +209,35 @@ jobs:
           }) + '\n', {flag: 'wx'})
           JS
           (cd "$SHADOW_OUT" && sha256sum registered-plan.json > registered-plan.sha256)
+          if [ "$SHADOW_COHORT" = worker-instrumentation ]; then
+            node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const path = process.env.SHADOW_TEST
+          const source = readFileSync(path, 'utf8')
+          const binding = '{ beforeAll, describe, expect, it } from "vitest"'
+          assert.equal(source.split(binding).length, 2)
+          assert.equal([...source.matchAll(/\bit\(/g)].length, 14)
+          const wrapper = [
+            '',
+            'function it(name: string, body: () => Promise<void>, timeout?: number) {',
+            '  return originalIt(name, async () => {',
+            '    console.log("BIKE_WORKER_BODY start " + Date.now())',
+            '    try {',
+            '      await body()',
+            '    } catch (error) {',
+            '      console.log("BIKE_WORKER_BODY throw " + Date.now())',
+            '      throw error',
+            '    } finally {',
+            '      console.log("BIKE_WORKER_BODY end " + Date.now())',
+            '    }',
+            '  }, timeout)',
+            '}',
+            '',
+          ].join('\n')
+          writeFileSync(path, source.replace(binding, '{ beforeAll, describe, expect, it as originalIt } from "vitest"') + wrapper)
+          JS
+          fi
           real_status=0
           pnpm exec vitest run "$SHADOW_TEST" --maxWorkers=1 --no-file-parallelism --reporter "$reporter" || real_status=$?
           (cd "$SHADOW_OUT" && sha256sum --check registered-plan.sha256)
