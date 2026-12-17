@@ -2,7 +2,11 @@ name: Bike research CI readiness
 
 on:
   push:
-    branches: [main, research/bike-ci-readiness, research/bike-timing-clock]
+    branches:
+      - main
+      - research/bike-ci-readiness
+      - research/bike-timing-clock
+      - research/bike-worker-timing
     paths:
       - .github/workflows/bike-shadow-readiness.yml
       - packages/domain/src/**
@@ -58,13 +62,17 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Capture and verify domain test timing
-        working-directory: packages/domain
+      - name: Capture and verify test timing
+        working-directory: ${{ github.ref_name == 'research/bike-worker-timing' && 'apps/worker' || 'packages/domain' }}
         shell: bash
         run: |
           export SHADOW_ROOT="$GITHUB_WORKSPACE/.bike-timing-evidence"
           mkdir -p "$SHADOW_ROOT/real"
-          export SHADOW_COHORT=instrumentation
+          export SHADOW_COHORT=instrumentation SHADOW_TEST=test/config.test.ts
+          if [ "$GITHUB_REF_NAME" = research/bike-worker-timing ]; then
+            export SHADOW_COHORT=worker-instrumentation SHADOW_TEST=test/settlement.test.ts
+            node scripts/ensure-assets.mjs
+          fi
           if [ "$GITHUB_REF" = refs/heads/main ]; then
             changes=$(git diff --name-only "$BIKE_PREVIOUS_COMMIT" "$GITHUB_SHA" -- src/)
             if [ -z "$changes" ]; then
@@ -104,6 +112,12 @@ jobs:
               }) + '\n', {flag: 'wx'})
               this.record('plan_frozen', {count: plan.length})
             }
+            onHookStart(context) { this.recordHook('hook_start', context) }
+            onHookEnd(context) { this.recordHook('hook_end', context) }
+            recordHook(kind, { name, entity }) {
+              const entity_id = createHash('sha256').update(entity.id).digest('hex')
+              this.record(kind, { hook: name, entity_id, entity_type: entity.type })
+            }
             onTestCaseReady(test) {
               const at = this.now()
               const test_id = this.ids.get(test.id)
@@ -134,7 +148,10 @@ jobs:
               clearTimeout(this.timers.get(test.id))
               this.timers.delete(test.id)
               const state = test.result().state
-              const fields = {test_id: this.ids.get(test.id), state}
+              const diagnostic = test.diagnostic()
+              const fields = {test_id: this.ids.get(test.id), state,
+                diagnostic_duration_ms: diagnostic?.duration ?? null,
+              }
               if (state === 'failed') fields.timestamp_source = 'vitest_reporter_result_receipt'
               this.record('verdict', fields, at)
             }
@@ -162,7 +179,7 @@ jobs:
           export SHADOW_MODE=real SHADOW_OUT="$SHADOW_ROOT/real"
           listing=$(mktemp)
           trap 'rm -f "$reporter" "$control" "$listing"' EXIT
-          pnpm exec vitest list test/config.test.ts --maxWorkers=1 --no-file-parallelism --json="$listing"
+          pnpm exec vitest list "$SHADOW_TEST" --maxWorkers=1 --no-file-parallelism --json="$listing"
           node --input-type=module - "$listing" <<'JS'
           import assert from 'node:assert/strict'
           import { readFileSync, writeFileSync } from 'node:fs'
@@ -172,7 +189,7 @@ jobs:
           assert.ok(Array.isArray(listed) && listed.length > 0)
           const ids = listed.map(test => {
             const path = relative(process.cwd(), resolve(test.file))
-            assert.equal(path, 'test/config.test.ts')
+            assert.equal(path, process.env.SHADOW_TEST)
             assert.ok(typeof test.name === 'string' && test.name.length > 0)
             return createHash('sha256').update(path).update('\0').update(test.name).digest('hex')
           })
@@ -184,7 +201,7 @@ jobs:
           JS
           (cd "$SHADOW_OUT" && sha256sum registered-plan.json > registered-plan.sha256)
           real_status=0
-          pnpm exec vitest run test/config.test.ts --maxWorkers=1 --no-file-parallelism --reporter "$reporter" || real_status=$?
+          pnpm exec vitest run "$SHADOW_TEST" --maxWorkers=1 --no-file-parallelism --reporter "$reporter" || real_status=$?
           (cd "$SHADOW_OUT" && sha256sum --check registered-plan.sha256)
           if [ "$SHADOW_COHORT" = instrumentation ]; then
             mkdir -p "$SHADOW_ROOT/controlled"
