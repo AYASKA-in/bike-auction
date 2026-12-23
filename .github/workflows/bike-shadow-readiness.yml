@@ -264,7 +264,7 @@ jobs:
           exit "$real_status"
       - name: Save redacted timing evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bike-timing-evidence
           path: .bike-timing-evidence/
